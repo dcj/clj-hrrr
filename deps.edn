@@ -1,5 +1,12 @@
 {:paths ["src" "resources"]
 
+ ;; NetCDF-Java is published to Unidata's own repository, not Maven Central.
+ ;; Central carries only the abandoned 4.x line and a legacy standalone GRIB
+ ;; decoder (edu.ucar/grib 8.0.29), which decodes the grid correctly but
+ ;; mis-applies the data section's reference value, giving a constant offset of
+ ;; several thousand on every value. Use the maintained 5.x from here.
+ :mvn/repos {"unidata-all" {:url "https://artifacts.unidata.ucar.edu/repository/unidata-all/"}}
+
  ;; The core is pure: S3 discovery, GRIB index parsing, byte-range assembly and
  ;; the Lambert Conformal projection need nothing but Clojure. A consumer that
  ;; only wants bytes, or only wants to know which bytes, pays for nothing else.
@@ -10,7 +17,11 @@
 
  :aliases {;; GRIB2 decoding, opt-in. NetCDF-Java is large and only
            ;; `hrrr.decode` needs it, so it is an alias rather than a dep.
-           :grib {:extra-deps {edu.ucar/grib {:mvn/version "5.5.3"}}}
+           :grib {:extra-deps {edu.ucar/grib {:mvn/version "5.5.3"}
+                               edu.ucar/cdm-core {:mvn/version "5.5.3"}
+                               ;; NetCDF-Java logs through SLF4J and complains
+                               ;; loudly without a binding.
+                               org.slf4j/slf4j-simple {:mvn/version "2.0.16"}}}
 
            :dev {:extra-paths ["dev"]}
 
