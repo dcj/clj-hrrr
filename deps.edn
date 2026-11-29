@@ -40,6 +40,12 @@
                    :main-opts ["-m" "nrepl.cmdline" "--port" "7894"
                                "--middleware" "[cider.nrepl/cider-middleware]"]}
 
-           :test {:extra-paths ["test"]
-                  :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
+           :test {:extra-paths ["test" "test/resources"]
+                  ;; The GRIB deps are here as well as in :grib, so that the
+                  ;; decoder's tests run in the ordinary suite rather than
+                  ;; needing a second command nobody remembers.
+                  :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                               edu.ucar/grib {:mvn/version "5.5.3"}
+                               edu.ucar/cdm-core {:mvn/version "5.5.3"}
+                               org.slf4j/slf4j-simple {:mvn/version "2.0.16"}}
                   :main-opts ["-m" "kaocha.runner" "--config-file" "tests.edn"]}}}
