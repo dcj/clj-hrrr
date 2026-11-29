@@ -69,6 +69,8 @@ The full API reference is embedded in the JAR as Markdown via [codox-md](https:/
 (docs/print-doc "hrrr.grid")
 ```
 
+`hrrr.decode` is the one namespace absent from the embedded docs, and the reason is the opt-in dependency: doc generation loads every namespace to read its metadata, and that one cannot load without the `:grib` alias. Its docstrings are in the source and the usage is above.
+
 ## License
 
 [MIT License](LICENSE) — Copyright (c) 2026 Clark Communications Corporation
