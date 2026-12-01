@@ -23,9 +23,11 @@
    leaves no truncated record that a later run would read as complete. A
    truncated GRIB2 record decodes to something; it does not announce itself.
 
-   `HRRR_CACHE` sets the root. There is no eviction: a cache that deletes
-   things while a backfill is reading them is worse than one that fills a disk
-   visibly, and the files are plain enough to remove by hand or by date."
+   `HRRR_CACHE` sets the root. Eviction is the CALLER'S to ask for, through
+   `retain-recent!`, and never happens on its own: a cache that deleted things
+   while a backfill was reading them would be worse than one that fills a disk
+   visibly. The layout puts the date at the top so a date's worth comes out in
+   one operation, by hand or by that function."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [hrrr.fetch :as fetch]
@@ -243,6 +245,21 @@
               :let [f (.toFile p)]]
         (cond
           (and keep-indexes? (str/ends-with? (.getName f) ".idx-cache")) nil
+          ;; A SYMLINK IS DELETED AS A LEAF, before the directory test below.
+          ;; `Files/walk` does not follow links, so a link is visited once and
+          ;; never descended, but `File.isDirectory` and `File.listFiles` DO
+          ;; follow it: a date directory that is a link to another disk looked
+          ;; like a non-empty directory, took the branch that spares a
+          ;; directory holding a kept index, and was reported flushed while
+          ;; nothing was deleted and every byte stayed where it was. It then
+          ;; reappeared in `cached-dates` and was re-reported on every later
+          ;; date for the length of the backfill. Removing a link never touches
+          ;; what it points at, which is the behaviour wanted here: the cache
+          ;; gives up its own entry and leaves another disk's files alone.
+          ;;
+          ;; `:freed` stays 0 for a link, because `.length` on one resolves to
+          ;; the target and those bytes are not freed.
+          (Files/isSymbolicLink p) (when (.delete f) (swap! deleted inc))
           ;; A directory still holding a kept index stays.
           (and (.isDirectory f) (seq (.listFiles f))) nil
           :else (let [n (if (.isDirectory f) 0 (.length f))]

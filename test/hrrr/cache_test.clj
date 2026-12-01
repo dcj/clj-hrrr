@@ -237,3 +237,40 @@
                                 (str/ends-with? (.getName ^java.io.File %) ".grib2"))
                           (file-seq (cache/date-dir root "20210701"))))
           "the records do not"))))
+
+(deftest a-symlinked-date-directory-is-removed-and-its-target-is-not
+  ;; The failure this guards: Files/walk does not follow links, but
+  ;; File.isDirectory and File.listFiles do, so a date directory that is a link
+  ;; took the branch sparing a non-empty directory and was reported flushed
+  ;; while nothing was deleted. It then came back in cached-dates on every
+  ;; later date for the length of the backfill.
+  (let [root (tmp-root)
+        elsewhere (io/file (tmp-root) "moved")
+        payload (io/file elsewhere "conus" "keep.grib2")]
+    (.mkdirs (io/file payload ".."))
+    (spit payload "bytes that must survive")
+    (.mkdirs (io/file root))
+    (java.nio.file.Files/createSymbolicLink
+     (.toPath (cache/date-dir root "20210701")) (.toPath elsewhere)
+     (into-array java.nio.file.attribute.FileAttribute []))
+    (is (= ["20210701"] (cache/cached-dates root)) "the link looks like a date")
+    (let [r (cache/flush-date! root "20210701")]
+      (is (= 1 (:deleted r)) "the link itself is removed")
+      (is (empty? (cache/cached-dates root)) "and does not come back")
+      (is (.isFile payload) "while what it pointed at is untouched")
+      (is (= "bytes that must survive" (slurp payload))))))
+
+(deftest a-symlink-inside-a-date-does-not-strand-the-directory
+  (let [root (tmp-root)
+        target (io/file (tmp-root) "target.grib2")
+        dir (io/file (cache/date-dir root "20210701") "conus")]
+    (spit (doto target (-> .getParentFile .mkdirs)) "elsewhere")
+    (.mkdirs dir)
+    (spit (io/file dir "real.grib2") "0123456789")
+    (java.nio.file.Files/createSymbolicLink
+     (.toPath (io/file dir "linked.grib2")) (.toPath target)
+     (into-array java.nio.file.attribute.FileAttribute []))
+    (cache/flush-date! root "20210701")
+    (is (not (.exists (cache/date-dir root "20210701")))
+        "the date directory goes, link and all")
+    (is (.isFile target) "the file behind the link stays")))
