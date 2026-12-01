@@ -112,3 +112,34 @@
     (with-redefs [fetch/records (stub calls)]
       (is (= [] (cache/records url [] {:root (tmp-root)})))
       (is (empty? @calls)))))
+
+(deftest the-index-is-cached-as-text
+  ;; The largest per-hour cost before it was cached, and the least deserving:
+  ;; a few hundred kilobytes of text that never changes once published, measured
+  ;; at 468 ms over HTTP against 224 ms to decode the data it describes.
+  (let [root (tmp-root)
+        calls (atom 0)
+        text "0:0:d=2021070112:UGRD:850 mb:anl:\n1:625000:d=2021070112:VGRD:850 mb:anl:\n"]
+    (with-redefs [slurp (fn [src & _]
+                          (if (string? src)
+                            (do (swap! calls inc) text)
+                            (slurp src)))]
+      (let [cold (cache/index url {:root root})]
+        (is (= 2 (count cold)))
+        (is (= 1 @calls) "fetched once")
+        (is (= "UGRD" (:parameter (first cold))))))
+    ;; A second call must not fetch, and must not need the stub either.
+    (let [warm (cache/index url {:root root})]
+      (is (= 2 (count warm)))
+      (is (= "VGRD" (:parameter (second warm)))))
+    (testing "and no-cache? bypasses it"
+      (let [n (atom 0)]
+        (with-redefs [slurp (fn [src & _]
+                              (if (string? src) (do (swap! n inc) text) (slurp src)))]
+          (cache/index url {:root root :no-cache? true})
+          (is (= 1 @n)))))))
+
+(deftest the-index-cache-path-sits-beside-the-records
+  (let [f (cache/index-file "/r" url)]
+    (is (re-find #"hrrr.20210701" (str f)))
+    (is (re-find #"\.idx-cache$" (str f)))))

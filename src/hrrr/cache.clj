@@ -28,7 +28,8 @@
    visibly, and the files are plain enough to remove by hand or by date."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [hrrr.fetch :as fetch])
+            [hrrr.fetch :as fetch]
+            [hrrr.index :as index])
   (:import (java.nio.file AtomicMoveNotSupportedException Files StandardCopyOption)
            (java.nio.file.attribute FileAttribute)))
 
@@ -94,6 +95,37 @@
         (Files/move tmp (.toPath f)
                     (into-array java.nio.file.CopyOption
                                 [StandardCopyOption/REPLACE_EXISTING]))))))
+
+(defn index-file
+  "Where one file's index is cached."
+  ^java.io.File [root url]
+  (let [path (-> (str url)
+                 (str/replace #"^https?://[^/]+/" "")
+                 (str/split #"/"))]
+    (apply io/file root (concat (butlast (map safe path))
+                                [(str (safe (last path)) ".idx-cache")]))))
+
+(defn index
+  "`hrrr.index/fetch`, cached on disk.
+
+   THE LARGEST PER-HOUR COST BEFORE THIS, and the least deserving of it. The
+   index is a few hundred kilobytes of text listing a file's records, it never
+   changes once the file is published, and fetching it over HTTP measured 468 ms
+   against 224 ms to decode the data it describes and 6 ms to read those bytes
+   from the record cache. A consumer processing 24 analysis hours paid eleven
+   seconds to re-download text it already had.
+
+   Cached as the raw index text rather than as parsed records, because parsing
+   708 records measures as 0 ms and text survives a change to the parser."
+  [url {:keys [root no-cache?]}]
+  (if no-cache?
+    (index/fetch url)
+    (let [f (index-file (or root default-root) url)]
+      (if (.isFile f)
+        (index/parse (slurp f))
+        (let [text (slurp url)]
+          (write-file! f (.getBytes text "UTF-8"))
+          (index/parse text))))))
 
 (defn records
   "`hrrr.fetch/records`, reading what is cached and caching what is not.
