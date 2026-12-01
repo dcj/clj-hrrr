@@ -87,7 +87,7 @@
   ^double [^Decoded h ^String field ^double lat ^double lon]
   (let [g (grid-named h field)
         cs (.getCoordinateSystem g)
-        ij (.findXYindexFromLatLon cs lat lon nil)
+        ij (.findXYindexFromLatLon cs (double lat) (double lon) nil)
         [i j] [(aget ^ints ij 0) (aget ^ints ij 1)]]
     (when (or (neg? (int i)) (neg? (int j)))
       (throw (ex-info "point is outside this GRIB2 grid"
@@ -128,3 +128,55 @@
         [i2 j2] (grid/lat-lon->ij domain (double lat) (double lon))]
     (and (<= (Math/abs (- (double (aget ^ints ij 0)) (double i2))) 1.0)
          (<= (Math/abs (- (double (aget ^ints ij 1)) (double j2))) 1.0))))
+
+(defn levels
+  "The vertical coordinate values of one field, in the file's own units.
+
+   For an isobaric field that is pressure in PASCALS, so 85000.0 is 850 mb.
+   Empty when the field has no vertical axis.
+
+   WHY THIS EXISTS: a GRIB2 file holding one field at several levels does not
+   present several fields. NetCDF-Java gives ONE variable with a vertical
+   dimension, so `fields` shows `u-component_of_wind_isobaric` once however many
+   levels the file carries, and picking a level is an index into that dimension
+   rather than a choice of field. A caller that fetched six levels in one
+   request and then read by field name would silently read the first level six
+   times."
+  [^Decoded h ^String field]
+  (let [cs (.getCoordinateSystem (grid-named h field))
+        ax (.getVerticalAxis cs)]
+    (if ax (vec (.getCoordValues ax)) [])))
+
+(defn value-at-level
+  "One field's value at a latitude, longitude and vertical level.
+
+   `level` is in the field's own units, which for an isobaric field is PASCALS:
+   pass 85000.0 for 850 mb. The NEAREST level is used, and `levels` tells you
+   what was available, so a caller can see how far it had to go.
+
+   Nearest rather than interpolated between levels because HRRR's isobaric
+   levels are 25 mb apart, about 700 feet near the surface, and wind shear over
+   700 feet is small beside the error already in a one-hour-old analysis.
+
+   `value-at` reads level index 0, which is correct for a single-level file and
+   silently wrong for a multi-level one. This is the function to use whenever
+   the file might hold more than one level."
+  ;; No primitive hints: Clojure allows at most four primitive args and this
+  ;; takes five.
+  [^Decoded h ^String field lat lon level]
+  (let [g (grid-named h field)
+        cs (.getCoordinateSystem g)
+        ij (.findXYindexFromLatLon cs (double lat) (double lon) nil)
+        [i j] [(aget ^ints ij 0) (aget ^ints ij 1)]]
+    (when (or (neg? (int i)) (neg? (int j)))
+      (throw (ex-info "point is outside this GRIB2 grid"
+                      {:lat lat :lon lon :field field :level level})))
+    (let [ax (.getVerticalAxis cs)
+          k (if ax (.findCoordElement ax (double level)) 0)]
+      (when (neg? (int k))
+        (throw (ex-info "no such level in this GRIB2 data"
+                        {:level level :field field
+                         :available (levels h field)
+                         :why "findCoordElement returned no index for that value"})))
+      (let [arr (.readDataSlice g 0 (int k) (int j) (int i))]
+        (double (.getFloat (.reduce arr) 0))))))

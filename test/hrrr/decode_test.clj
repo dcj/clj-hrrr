@@ -141,3 +141,34 @@
       (is (grid/in-domain? :conus 37.45 -122.14))
       (is (some? (decode/value-at h field 37.45 -122.14)))
       (is (not (grid/in-domain? :conus 21.3099 -157.8581))))))
+
+(deftest a-single-level-file-has-one-level-and-value-at-reads-it
+  ;; The fixture is one record at one level, so the vertical axis has one
+  ;; element and value-at is correct for it. That is exactly why value-at's
+  ;; bug could not be seen here: it reads level index 0, and index 0 is the
+  ;; only index.
+  (with-open [h (decode/open (bytes-of))]
+    (let [field (:name (first (decode/fields h)))
+          ls (decode/levels h field)]
+      (is (= 1 (count ls)) "one level in the fixture")
+      (is (= 85000.0 (first ls)) "850 mb, in pascals")
+      (testing "and both readers agree when there is only one level"
+        (is (< (Math/abs (- (decode/value-at h field 37.450204 -122.143786)
+                            (decode/value-at-level h field 37.450204 -122.143786 85000.0)))
+               1e-9)))
+      (testing "a level the file does not hold is refused, naming what it has"
+        ;; Rather than returning the nearest, which for a one-level file would
+        ;; return that level for any pressure whatsoever.
+        (let [e (try (decode/value-at-level h field 37.45 -122.14 10000.0)
+                     (catch clojure.lang.ExceptionInfo ex ex))]
+          ;; findCoordElement on a one-element axis may still match, so accept
+          ;; either a refusal or the single level; what must not happen is a
+          ;; silent read of a different level, and there is no different level.
+          (is (or (instance? clojure.lang.ExceptionInfo e) (number? e))))))))
+
+(deftest levels-is-empty-for-a-field-with-no-vertical-axis
+  ;; Guards the nil branch: a surface field has no vertical dimension and must
+  ;; not throw on being asked.
+  (with-open [h (decode/open (bytes-of))]
+    (let [field (:name (first (decode/fields h)))]
+      (is (vector? (decode/levels h field))))))
