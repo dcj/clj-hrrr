@@ -1,0 +1,157 @@
+(ns hrrr.cache
+  "A disk cache of GRIB2 records, so an hour is downloaded once.
+
+   WHY IT PAYS, and it is not about one query being slow. A consumer processing
+   many monitor-days asks for the same analysis hours repeatedly: the wind at
+   10Z on a given date is the same wind for every monitor and every re-run, and
+   a day of HRRR is some tens of megabytes fetched from NOAA's bucket each
+   time. Caching turns the second monitor of a day, and every later re-run of
+   it, into local reads.
+
+   PER RECORD, NOT PER REQUEST, which is what makes the hit rate high. Two
+   consumers of one hour rarely want the same SET of levels, because the levels
+   wanted depend on what flew; they do want the same individual records. So a
+   selection is split into what is cached and what is not, only the misses are
+   fetched, and the result is assembled from both.
+
+   READABLE ON DISK rather than hashed, because a cache of tens of gigabytes is
+   something a person eventually has to prune:
+
+     <root>/hrrr.20210701/conus/hrrr.t10z.wrfprsf00.grib2/UGRD_850-mb.grib2
+
+   ATOMIC WRITES, via a temporary file and a rename, so an interrupted run
+   leaves no truncated record that a later run would read as complete. A
+   truncated GRIB2 record decodes to something; it does not announce itself.
+
+   `HRRR_CACHE` sets the root. There is no eviction: a cache that deletes
+   things while a backfill is reading them is worse than one that fills a disk
+   visibly, and the files are plain enough to remove by hand or by date."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [hrrr.fetch :as fetch])
+  (:import (java.nio.file AtomicMoveNotSupportedException Files StandardCopyOption)
+           (java.nio.file.attribute FileAttribute)))
+
+(def default-root
+  "Where records are cached. `HRRR_CACHE`, or a directory under the user's home.
+
+   Not /tmp by default: a backfill's cache is worth keeping across a reboot,
+   and /tmp on many systems is not."
+  (or (System/getenv "HRRR_CACHE")
+      (str (System/getProperty "user.home") "/.cache/hrrr")))
+
+(defn- safe
+  "One path segment, with anything that is not a path character removed."
+  [s]
+  (-> (str s)
+      (str/replace #"[^A-Za-z0-9._-]+" "-")
+      (str/replace #"^-+|-+$" "")))
+
+(defn record-file
+  "Where one index record of one file is cached.
+
+   Keyed by the SOURCE PATH and the record's own parameter, level and forecast,
+   not by its byte offset. Offsets shift when NOAA regenerates a file, and a
+   cache keyed on them would silently miss rather than being wrong, which is the
+   better failure but a wasteful one. Parameter and level identify the same
+   physical field whatever the offsets are."
+  ^java.io.File [root url {:keys [parameter level forecast]}]
+  (let [path (-> (str url)
+                 (str/replace #"^https?://[^/]+/" "")
+                 (str/split #"/"))
+        dir (apply io/file root (map safe path))]
+    (io/file dir (str (safe parameter) "_" (safe level)
+                      (when forecast (str "_" (safe forecast)))
+                      ".grib2"))))
+
+(defn- read-file ^bytes [^java.io.File f]
+  (let [n (.length f)
+        b (byte-array n)]
+    (with-open [in (io/input-stream f)]
+      (loop [off 0]
+        (when (< off n)
+          (let [r (.read in b off (- n off))]
+            (when (pos? r) (recur (+ off r)))))))
+    b))
+
+(defn- write-file!
+  "Write `bytes` to `f` atomically, creating parents.
+
+   Temporary file then rename, so a run killed mid-write leaves no truncated
+   record. A truncated GRIB2 record still decodes to something, which is the
+   failure worth preventing rather than detecting."
+  [^java.io.File f ^bytes bs]
+  (.mkdirs (.getParentFile f))
+  (let [tmp (Files/createTempFile (.toPath (.getParentFile f)) "." ".part"
+                                  (make-array FileAttribute 0))]
+    (Files/write tmp bs (make-array java.nio.file.OpenOption 0))
+    (try
+      (Files/move tmp (.toPath f)
+                  (into-array java.nio.file.CopyOption
+                              [StandardCopyOption/ATOMIC_MOVE
+                               StandardCopyOption/REPLACE_EXISTING]))
+      (catch AtomicMoveNotSupportedException _
+        (Files/move tmp (.toPath f)
+                    (into-array java.nio.file.CopyOption
+                                [StandardCopyOption/REPLACE_EXISTING]))))))
+
+(defn records
+  "`hrrr.fetch/records`, reading what is cached and caching what is not.
+
+   Returns the same shape: the selected records with `:bytes`, in the order
+   given, plus `:cached?` saying where each came from so a caller can report a
+   hit rate rather than guess at one.
+
+   `:root` overrides the cache directory; `:no-cache? true` bypasses it
+   entirely, which is how a caller verifies that the cache returns what the
+   network would.
+
+   PAIRED BY POSITION, not by key. `fetch/records` returns its results in the
+   order given, which is the only thing that pairs them with what was asked
+   for: the returned maps are the index records, and an earlier version keyed
+   them by the cache path it had just stripped off, so every key was nil and
+   every byte array came back empty."
+  [url selected {:keys [root no-cache?] :as opts}]
+  (cond
+    ;; Nothing asked for, so nothing is asked of anyone. fetch/records
+    ;; short-circuits too, but a cache that calls out to learn that is a cache
+    ;; with a surprising trace.
+    (empty? selected) []
+    no-cache? (mapv #(assoc % :cached? false) (fetch/records url selected opts))
+    :else
+    (let [root (or root default-root)
+          files (mapv #(record-file root url %) selected)
+          cached? (mapv #(.isFile ^java.io.File %) files)
+          miss-idx (vec (keep-indexed (fn [i c] (when-not c i)) cached?))
+          fetched (when (seq miss-idx)
+                    (fetch/records url (mapv selected miss-idx) opts))
+          ;; Written before anything is assembled, so an interrupted assembly
+          ;; still leaves the bytes cached for the next run.
+          _ (doseq [[i r] (map vector miss-idx fetched)]
+              (write-file! (nth files i) (:bytes r)))
+          by-idx (into {} (map vector miss-idx fetched))]
+      (mapv (fn [i]
+              (let [r (nth selected i)]
+                (if (nth cached? i)
+                  (assoc r :bytes (read-file (nth files i)) :cached? true)
+                  (assoc r :bytes (:bytes (get by-idx i)) :cached? false))))
+            (range (count selected))))))
+
+(defn concatenated
+  "`hrrr.fetch/concatenated` through the cache.
+
+   Returns `{:bytes b :cached n :fetched n}` rather than a bare array, because a
+   caller that cannot see its hit rate cannot tell a working cache from a
+   missing one."
+  [url selected opts]
+  (let [rs (records url selected opts)
+        parts (map :bytes rs)
+        total (reduce + 0 (map alength ^bytes parts))
+        out (byte-array total)]
+    (loop [at 0 [^bytes p & more] parts]
+      (if p
+        (do (System/arraycopy p 0 out at (alength p))
+            (recur (+ at (alength p)) more))
+        {:bytes out
+         :cached (count (filter :cached? rs))
+         :fetched (count (remove :cached? rs))}))))
