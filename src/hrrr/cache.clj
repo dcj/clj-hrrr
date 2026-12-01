@@ -187,3 +187,120 @@
         {:bytes out
          :cached (count (filter :cached? rs))
          :fetched (count (remove :cached? rs))}))))
+
+(def ^:private date-pattern #"\d{8}")
+
+(defn- date-key
+  "One HRRR date as the eight digits the layout uses, or a refusal.
+
+   VALIDATED, BECAUSE THIS NAMES A DIRECTORY THAT GETS DELETED. `safe` already
+   strips a `..` or a leading slash to nothing, so a traversal cannot escape the
+   root by construction; what it cannot do is tell the difference between a
+   malformed date and a date, and silently flushing `<root>/hrrr.` instead of
+   what the caller meant is the kind of success that hides a bug. Eight digits
+   or an exception."
+  [date]
+  (let [d (str/replace (str date) #"-" "")]
+    (when-not (re-matches date-pattern d)
+      (throw (ex-info "not an HRRR date" {:date date :expected "YYYYMMDD or YYYY-MM-DD"})))
+    d))
+
+(defn date-dir
+  "The directory holding one HRRR date's cached records and indexes.
+
+   The layout puts the date at the top, which is what makes a date's worth of
+   cache removable in one operation: `<root>/hrrr.20210701/conus/...`."
+  ^java.io.File [root date]
+  (io/file (or root default-root) (str "hrrr." (date-key date))))
+
+(defn cached-dates
+  "The HRRR dates present in the cache, oldest first.
+
+   Read from the directory names rather than tracked, so it is correct after a
+   crash, after a hand-pruning, and across separate runs that know nothing of
+   each other."
+  [root]
+  (let [r (io/file (or root default-root))]
+    (if-not (.isDirectory r)
+      []
+      (->> (.listFiles r)
+           (keep (fn [^java.io.File f]
+                   (when (.isDirectory f)
+                     (second (re-matches #"hrrr\.(\d{8})" (.getName f))))))
+           sort
+           vec))))
+
+(defn- delete-under!
+  "Delete a directory's contents and itself, optionally sparing the indexes.
+
+   Walks with `Files/walk` and deletes only what is inside, so a symlink planted
+   in the cache cannot redirect the delete outside it."
+  [^java.io.File target keep-indexes?]
+  (let [freed (atom 0) deleted (atom 0)]
+    (with-open [walk (Files/walk (.toPath target)
+                                 (into-array java.nio.file.FileVisitOption []))]
+      (doseq [^java.nio.file.Path p (reverse (doall (iterator-seq (.iterator walk))))
+              :let [f (.toFile p)]]
+        (cond
+          (and keep-indexes? (str/ends-with? (.getName f) ".idx-cache")) nil
+          ;; A directory still holding a kept index stays.
+          (and (.isDirectory f) (seq (.listFiles f))) nil
+          :else (let [n (if (.isDirectory f) 0 (.length f))]
+                  (when (.delete f) (swap! freed + n) (swap! deleted inc))))))
+    {:freed @freed :deleted @deleted}))
+
+(defn flush-date!
+  "Delete one HRRR date's cached records, returning the bytes freed.
+
+   WHY THE LIBRARY OWNS THIS rather than the consumer running a recursive
+   delete: the consumer knows it is finished with a date, and this namespace
+   knows which directory that means. A caller computing the path itself would
+   encode this layout a second time, and the thing it would be computing is an
+   argument to a recursive delete.
+
+   Prefer `retain-recent!` for a backfill. Flushing an individual date needs the
+   caller to know that no later work wants it, and that is a harder thing to
+   know than it looks: an analysis day in a local zone spans TWO HRRR dates and
+   consecutive local days SHARE one, so flushing yesterday's date by name
+   discards records today still wants."
+  ([root date] (flush-date! root date {}))
+  ([root date {:keys [keep-indexes?]}]
+   (let [target (date-dir root date)]
+     (if-not (.isDirectory target)
+       {:freed 0 :deleted 0 :date (date-key date) :existed false}
+       (assoc (delete-under! target keep-indexes?)
+              :date (date-key date) :existed true)))))
+
+(defn retain-recent!
+  "Keep the `n` most recent HRRR dates in the cache and delete the rest.
+
+   A ROLLING WINDOW, which is the right shape for a backfill walking dates in
+   order and the reason to prefer it over flushing a date by name. An analysis
+   day in a local zone spans two HRRR dates, and consecutive local days share
+   one: local 2021-07-01 in Los Angeles reads from `20210701` and `20210702`,
+   and local 2021-07-02 reads from `20210702` and `20210703`. So \"delete the
+   date I just finished\" deletes records the next day wants, while a window of
+   two or more keeps the shared date by construction and needs no reasoning
+   about what is still wanted.
+
+   IT IS NOT AN LRU, and the difference matters here. Eviction is by DATE, not
+   by when a file was last touched, because the consumer walks dates in order:
+   the oldest date is the one that will not be asked for again, and recency of
+   access would keep whatever a stray out-of-order query happened to touch.
+
+   BY WHAT IS ON DISK, not by what this process fetched, so it also collects
+   what an earlier run abandoned when it was killed.
+
+   Returns `{:kept [...] :flushed [...] :freed n}`."
+  ([root n] (retain-recent! root n {}))
+  ([root n {:keys [keep-indexes?]}]
+   (when-not (and (integer? n) (pos? n))
+     (throw (ex-info "the window must be a positive number of dates" {:n n})))
+   (let [dates (cached-dates root)
+         kept (set (take-last n dates))
+         doomed (remove kept dates)
+         results (mapv #(flush-date! root % {:keep-indexes? keep-indexes?}) doomed)]
+     {:kept (vec (sort kept))
+      :flushed (vec doomed)
+      :freed (reduce + 0 (map :freed results))
+      :deleted (reduce + 0 (map :deleted results))})))

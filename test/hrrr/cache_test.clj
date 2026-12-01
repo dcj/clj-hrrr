@@ -5,7 +5,9 @@
    to call it only for what is missing, and both are testable by substituting
    the fetcher and counting its calls. A test that reached NOAA would measure
    NOAA."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.string :as str]
             [hrrr.cache :as cache]
             [hrrr.fetch :as fetch]))
 
@@ -17,6 +19,8 @@
   [{:parameter "UGRD" :level "850 mb" :forecast "anl" :offset 0 :length 10}
    {:parameter "VGRD" :level "850 mb" :forecast "anl" :offset 10 :length 10}
    {:parameter "UGRD" :level "925 mb" :forecast "anl" :offset 20 :length 10}])
+
+(defn- cached-dates-of [root] (cache/cached-dates root))
 
 (def ^:private url "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.20210701/conus/hrrr.t11z.wrfprsf00.grib2")
 
@@ -143,3 +147,93 @@
   (let [f (cache/index-file "/r" url)]
     (is (re-find #"hrrr.20210701" (str f)))
     (is (re-find #"\.idx-cache$" (str f)))))
+
+(deftest a-date-is-flushed-and-the-rest-is-left-alone
+  (let [root (tmp-root)
+        other "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.20210702/conus/hrrr.t00z.wrfprsf00.grib2"]
+    ;; Two dates in the cache, because the point of a per-date flush is that it
+    ;; takes one date: a local day spans two UTC dates and consecutive local
+    ;; days SHARE one, so a flush that took everything would delete what the
+    ;; next day needs.
+    (with-redefs [fetch/records (fn [_ sel _] (mapv #(assoc % :bytes (byte-array 32)) sel))]
+      (cache/records url sel {:root root})
+      (cache/records other sel {:root root}))
+    (is (.isDirectory (cache/date-dir root "20210701")))
+    (is (.isDirectory (cache/date-dir root "20210702")))
+    (let [r (cache/flush-date! root "20210701")]
+      (is (:existed r))
+      (is (pos? (:freed r)))
+      (is (not (.exists (cache/date-dir root "20210701"))) "the flushed date is gone")
+      (is (.isDirectory (cache/date-dir root "20210702")) "the other date is untouched"))
+    (testing "flushing a date that was never cached is not an error"
+      (let [r (cache/flush-date! root "20201231")]
+        (is (= 0 (:freed r)))
+        (is (false? (:existed r)))))
+    (testing "the date may be written with dashes"
+      (is (= (str (cache/date-dir root "20210702")) (str (cache/date-dir root "2021-07-02")))))))
+
+(deftest flushing-refuses-anything-that-is-not-a-date
+  ;; A recursive delete driven by a string that arrived from somewhere else.
+  ;; `safe` already strips a `..` or a leading slash to nothing, so traversal
+  ;; cannot escape the root by construction; what it cannot do is tell a
+  ;; malformed date from a date, and quietly deleting `<root>/hrrr.` instead of
+  ;; what the caller meant is the kind of success that hides a bug. So the
+  ;; guard is the DATE FORMAT, not the path.
+  (let [root (tmp-root)]
+    (doseq [bad ["" ".." "../.." "/" "/etc" "2021-7-1" "202107011" "hrrr.20210701"
+                 "20210701; rm -rf /" nil]]
+      (is (thrown? clojure.lang.ExceptionInfo (cache/flush-date! root bad))
+          (str "must refuse " (pr-str bad))))
+    (testing "and accepts the two spellings of a real date"
+      (is (= "20210701" (:date (cache/flush-date! root "20210701"))))
+      (is (= "20210701" (:date (cache/flush-date! root "2021-07-01")))))))
+
+(deftest the-window-rolls-and-evicts-the-oldest-dates
+  (let [root (tmp-root)
+        base "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.%s/conus/hrrr.t00z.wrfprsf00.grib2"]
+    (with-redefs [fetch/records (fn [_ s _] (mapv #(assoc % :bytes (byte-array 64)) s))]
+      (doseq [d ["20210701" "20210702" "20210703" "20210704" "20210705"]]
+        (cache/records (format base d) sel {:root root})))
+    (is (= ["20210701" "20210702" "20210703" "20210704" "20210705"]
+           (cache/cached-dates root)))
+    (let [r (cache/retain-recent! root 3)]
+      (is (= ["20210703" "20210704" "20210705"] (:kept r)))
+      (is (= ["20210701" "20210702"] (:flushed r)) "the OLDEST go, by date not by access")
+      (is (pos? (:freed r)))
+      (is (= ["20210703" "20210704" "20210705"] (cached-dates-of root))))
+    (testing "running it again is a no-op"
+      (let [r (cache/retain-recent! root 3)]
+        (is (empty? (:flushed r)))
+        (is (zero? (:freed r)))))
+    (testing "a window wider than the cache keeps everything"
+      (is (empty? (:flushed (cache/retain-recent! root 10)))))
+    (testing "a window of zero or less is refused rather than deleting everything"
+      (doseq [bad [0 -1 nil 2.5]]
+        (is (thrown? clojure.lang.ExceptionInfo (cache/retain-recent! root bad)))))))
+
+(deftest the-window-reads-the-disk-so-it-collects-an-abandoned-run
+  ;; Eviction is by what is present, not by what this process fetched, so a
+  ;; date left behind by a run that was killed is collected by the next one.
+  (let [root (tmp-root)]
+    (doseq [d ["20200101" "20210704" "20210705"]]
+      (.mkdirs (io/file (cache/date-dir root d) "conus")))
+    (is (= ["20200101" "20210704" "20210705"] (cache/cached-dates root)))
+    (let [r (cache/retain-recent! root 2)]
+      (is (= ["20200101"] (:flushed r)) "the stray from an earlier run"))))
+
+(deftest indexes-can-be-kept-across-a-flush
+  (let [root (tmp-root)
+        text "0:0:d=2021070112:UGRD:850 mb:anl:\n"]
+    (with-redefs [fetch/records (fn [_ sel _] (mapv #(assoc % :bytes (byte-array 4096)) sel))
+                  slurp (fn [src & _] (if (string? src) text (slurp src)))]
+      (cache/records url sel {:root root})
+      (cache/index (str url ".idx") {:root root}))
+    (let [r (cache/flush-date! root "20210701" {:keep-indexes? true})]
+      (is (pos? (:freed r)))
+      (is (seq (filter #(str/ends-with? (.getName ^java.io.File %) ".idx-cache")
+                       (file-seq (cache/date-dir root "20210701"))))
+          "the index survives")
+      (is (empty? (filter #(and (.isFile ^java.io.File %)
+                                (str/ends-with? (.getName ^java.io.File %) ".grib2"))
+                          (file-seq (cache/date-dir root "20210701"))))
+          "the records do not"))))

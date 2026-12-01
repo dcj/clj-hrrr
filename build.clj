@@ -6,7 +6,7 @@
             [deps-deploy.deps-deploy :as dd]))
 
 (def lib 'com.dcj/clj-hrrr)
-(def version "0.1.3")
+(def version "0.1.4")
 (def class-dir "target/classes")
 
 (defn test "Run all the tests." [opts]
