@@ -321,3 +321,40 @@
       :flushed (vec doomed)
       :freed (reduce + 0 (map :freed results))
       :deleted (reduce + 0 (map :deleted results))})))
+
+(defn retain-near!
+  "Keep the cached dates NEAREST `anchor`, up to `n`, and delete the rest.
+
+   WHY `retain-recent!` IS WRONG FOR A BACKFILL OF OLD DATES, which is what it
+   was written for and does not do. It keeps the n most recent dates by absolute
+   date, on the reasoning that a consumer walking dates in order will not ask
+   for the oldest again. That reasoning holds only while the dates being
+   processed are the newest in the cache. Backfilling 2018 with 2023 entries
+   left over from an earlier run, every call keeps the 2023 dates and deletes
+   the 2018 ones just fetched:
+
+     cache: kept [20230902 20230903 20230904], flushed [20180602 20180603 20180604]
+
+   so each date re-downloaded its whole 672 records from NOAA, with the window
+   working exactly against the cache it exists to bound.
+
+   NEAREST TO THE ANCHOR, therefore, where the anchor is the date being
+   processed. That is the same thing as `retain-recent!` whenever the walk is at
+   the newest dates in the cache, and it is right in the case `retain-recent!`
+   inverts. Distance is on the date string, which is zero-padded and so orders
+   and subtracts correctly as an integer.
+
+   Returns `{:kept [...] :flushed [...] :freed n :deleted n}`."
+  ([root anchor n] (retain-near! root anchor n {}))
+  ([root anchor n {:keys [keep-indexes?]}]
+   (when-not (and (integer? n) (pos? n))
+     (throw (ex-info "the window must be a positive number of dates" {:n n})))
+   (let [a (Long/parseLong (date-key anchor))
+         dates (cached-dates root)
+         kept (set (take n (sort-by (fn [d] (Math/abs (- (Long/parseLong d) a))) dates)))
+         doomed (remove kept dates)
+         results (mapv #(flush-date! root % {:keep-indexes? keep-indexes?}) doomed)]
+     {:kept (vec (sort kept))
+      :flushed (vec doomed)
+      :freed (reduce + 0 (map :freed results))
+      :deleted (reduce + 0 (map :deleted results))})))

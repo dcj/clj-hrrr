@@ -274,3 +274,33 @@
     (is (not (.exists (cache/date-dir root "20210701")))
         "the date directory goes, link and all")
     (is (.isFile target) "the file behind the link stays")))
+
+(deftest the-window-keeps-what-is-near-the-work-not-what-is-newest
+  ;; retain-recent! inverts when a backfill processes dates OLDER than stale
+  ;; entries: it kept the 2023 dates and deleted the 2018 ones just fetched, so
+  ;; every date re-downloaded. retain-near! anchors on the date being processed.
+  (let [root (tmp-root)]
+    (doseq [d ["20180601" "20180602" "20180603" "20230902" "20230903" "20230904"]]
+      (.mkdirs (io/file (cache/date-dir root d) "conus")))
+    (testing "retain-recent! keeps the newest, which is the bug"
+      (let [r (cache/retain-recent! root 3)]
+        (is (= ["20230902" "20230903" "20230904"] (:kept r)))
+        (is (= ["20180601" "20180602" "20180603"] (:flushed r)))))
+    ;; rebuild and do it the right way round
+    (doseq [d ["20180601" "20180602" "20180603"] ]
+      (.mkdirs (io/file (cache/date-dir root d) "conus")))
+    (testing "retain-near! anchored on the work keeps the work"
+      (let [r (cache/retain-near! root "20180602" 3)]
+        (is (= ["20180601" "20180602" "20180603"] (:kept r)))
+        (is (= ["20230902" "20230903" "20230904"] (:flushed r)))))))
+
+(deftest retain-near-matches-retain-recent-on-a-forward-walk
+  ;; The case retain-recent! was written for: the two must agree there.
+  (let [root (tmp-root)]
+    (doseq [d ["20210701" "20210702" "20210703" "20210704" "20210705"]]
+      (.mkdirs (io/file (cache/date-dir root d) "conus")))
+    (is (= ["20210703" "20210704" "20210705"]
+           (:kept (cache/retain-near! root "20210704" 3))))
+    (testing "and a positive window is still required"
+      (doseq [bad [0 -1 nil 2.5]]
+        (is (thrown? clojure.lang.ExceptionInfo (cache/retain-near! root "20210704" bad)))))))
